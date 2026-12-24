@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { OneScreen, SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 
 type State = ApiResponse<typeof api, "getState">;
@@ -96,12 +96,13 @@ function baseFrames(camera: Camera, nominal: number): number {
 
 /**
  * Result digits as large as the phone width allows on one line.
- * More result rows shrink the type so input + results stay on one screen.
+ * More result rows shrink the type so input + results stay on one screen;
+ * past that the results scroll in the Fill under the fixed input row.
  */
 function resultFontSize(resultCount: number): string {
   // Usual case is 2 cameras (1 result row): huge. More sources shrink
-  // stepwise, still one line; past that the result list scrolls under
-  // the sticky input.
+  // stepwise, still one line; past that the result list scrolls in the
+  // Fill below the fixed input row.
   if (resultCount <= 1) return "clamp(2.75rem, 14.5vw, 4rem)";
   if (resultCount === 2) return "clamp(2.625rem, 13.8vw, 3.75rem)";
   if (resultCount === 3) return "clamp(2.375rem, 12vw, 3.25rem)";
@@ -151,7 +152,10 @@ function TcDisplay({ tc, fontSize }: { tc: string | null; fontSize: string }) {
   );
 }
 
-type WakeLockSentinelLike = { release: () => Promise<void> };
+type WakeLockSentinelLike = {
+  release: () => Promise<void>;
+  addEventListener?: (type: "release", listener: () => void) => void;
+};
 type NavigatorWithWakeLock = Navigator & {
   wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
 };
@@ -181,26 +185,35 @@ export function App() {
     let sentinel: WakeLockSentinelLike | null = null;
     let cancelled = false;
     const request = async () => {
+      if (sentinel) return;
       try {
         const wakeLock = (navigator as NavigatorWithWakeLock).wakeLock;
         if (!wakeLock || document.visibilityState !== "visible") return;
         sentinel = await wakeLock.request("screen");
+        // 系統可能自行釋放（低電量等）：記下失效，下次點按/回前景再申請。
+        sentinel.addEventListener?.("release", () => {
+          sentinel = null;
+        });
         if (cancelled) {
           await sentinel.release().catch(() => undefined);
           sentinel = null;
         }
       } catch {
+        sentinel = null;
         // Unsupported or denied: nothing to do.
       }
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") void request();
     };
+    const onPointerDown = () => void request();
     void request();
     document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("pointerdown", onPointerDown);
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("pointerdown", onPointerDown);
       void sentinel?.release().catch(() => undefined);
     };
   }, []);
@@ -272,13 +285,21 @@ export function App() {
   const inputInvalid = (digits.length === 6 || digits.length === 8) && parsed === null;
   const baselineExpanded = baselineOpen || cameras.length === 0;
 
-  const resultFor = (camera: Camera): string | null => {
+  // day: 跨午夜標示（+1 隔日 / −1 前一日），避免 00:13 被誤讀成當天凌晨。
+  const resultFor = (camera: Camera): { tc: string; day: number } | null => {
     if (!parsed || !source) return null;
-    return formatFrames(
-      partsToFrames(parsed, nominal) + baseFrames(camera, nominal) - baseFrames(source, nominal),
-      nominal,
-    );
+    const raw =
+      partsToFrames(parsed, nominal) + baseFrames(camera, nominal) - baseFrames(source, nominal);
+    return { tc: formatFrames(raw, nominal), day: Math.floor(raw / (24 * 60 * 60 * nominal)) };
   };
+  const hint =
+    digits.length === 0
+      ? "打 6 碼出結果，續打 2 碼格數 · 點框清空重打"
+      : digits.length < 6
+        ? `還差 ${6 - digits.length} 碼出結果`
+        : digits.length === 7
+          ? "再打 1 碼格數，或刪 1 碼用整秒"
+          : "點框清空重打";
   const others = cameras.filter((c) => c.id !== source?.id);
   const fontSize = resultFontSize(others.length);
 
@@ -316,92 +337,102 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <SafeAreaTopScrim backgroundColor="var(--bg)" />
-      <main className="mx-auto w-full max-w-xl px-3 pb-6">
-        {/* ── 換算（一屏主畫面；多機時結果捲動、來源＋輸入常駐頂部） ── */}
-        <section aria-label="換算">
-          <div className="sticky top-0 z-10 -mx-3 bg-[var(--bg)] px-3 pt-2 pb-2">
-            <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={
-                cameras.length > 3 ? "sr-only" : "shrink-0 text-sm font-medium text-[var(--dim)]"
-              }
+    <OneScreen role="main" className="bg-[var(--bg)] px-3 text-[var(--text)]">
+      {/* ── 來源＋輸入：固定列，永遠在頂部 ──
+          結果與基準在下方 Fill 內捲動，捲動內容在輸入列下緣乾淨裁切；
+          不用 sticky，否則結果列會鑽到輸入區底下被遮住（標籤消失）。 */}
+      <div className="pt-2 pb-2">
+        <div className="flex flex-wrap items-center gap-2">
+        <span
+          className={
+            cameras.length > 3 ? "sr-only" : "shrink-0 text-sm font-medium text-[var(--dim)]"
+          }
+        >
+          來源
+        </span>
+        {cameras.map((camera) => {
+          const active = source?.id === camera.id;
+          return (
+            <button
+              key={camera.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => chooseSource(camera.id)}
+              className={`min-h-12 max-w-[42vw] truncate rounded-[var(--radius)] font-bold ${
+                cameras.length > 4 ? "px-4 text-base" : "px-6 text-lg"
+              } ${
+                active
+                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                  : "bg-[var(--surface)] text-[var(--text)] ring-1 ring-[var(--border)]"
+              }`}
             >
-              來源
-            </span>
-            {cameras.map((camera) => {
-              const active = source?.id === camera.id;
-              return (
-                <button
-                  key={camera.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => chooseSource(camera.id)}
-                  className={`min-h-12 rounded-full font-bold ${
-                    cameras.length > 4 ? "px-4 text-base" : "px-6 text-lg"
-                  } ${
-                    active
-                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                      : "bg-[var(--surface)] text-[var(--text)] ring-1 ring-[var(--border)]"
-                  }`}
-                >
-                  {camera.name}
-                </button>
-              );
-              })}
-            </div>
+              {camera.name}
+            </button>
+          );
+          })}
+        </div>
 
-            {/* 輸入區：藍底青字，與下方琥珀結果明確區隔 */}
-            <div className="mt-2 overflow-hidden rounded-[var(--radius)] bg-[var(--input-bg)] ring-1 ring-[var(--input-text)]/40">
-              <div className="px-4 pt-2 pb-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="tc-input" className="text-sm font-semibold text-[var(--input-text)]">
-                  輸入{source ? ` ${source.name}` : ""} TC
-                </label>
-                <span className="tc-digits text-xs text-[var(--panel-dim)]">{fps} fps</span>
-              </div>
-              <input
-                id="tc-input"
-                ref={inputRef}
-                value={formatDigits(digits)}
-                onChange={(e) => setDigits(e.target.value.replace(/\D/g, "").slice(0, 8))}
-                onFocus={(e) => e.currentTarget.select()}
-                onClick={() => {
-                  // 連續對時：點一下清空重打，不用逐字刪。
-                  if (digits) setDigits("");
-                }}
-                inputMode="numeric"
-                pattern="[0-9]*"
-                autoFocus
-                autoComplete="off"
-                disabled={cameras.length === 0}
-                placeholder="--:--:--:--"
-                aria-invalid={inputInvalid}
-                className="tc-digits w-full bg-transparent font-extrabold text-[var(--input-text)] caret-[var(--input-text)] outline-none placeholder:text-[var(--panel-dim)] placeholder:opacity-40"
-                style={{ fontSize: "clamp(2.5rem, 12vw, 3rem)", lineHeight: 1.15, letterSpacing: "-0.02em" }}
-              />
-              <p className="mt-0.5 min-h-5 text-xs" role={inputInvalid ? "alert" : undefined}>
-                {inputInvalid ? (
-                  <span className="text-[#ff7a6b]">數值不對：時 00–23、分秒 00–59、格數小於 {nominal}</span>
-                ) : (
-                  <span className="text-[var(--panel-dim)]">打 6 碼出結果，續打 2 碼格數 · 點框清空重打</span>
-                )}
-                </p>
-              </div>
-            </div>
+        {/* 輸入區：藍底青字，與下方琥珀結果明確區隔 */}
+        <div className="mt-2 overflow-hidden rounded-[var(--radius)] bg-[var(--input-bg)] ring-1 ring-[var(--input-text)]/40">
+          <div className="px-4 pt-2 pb-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="tc-input" className="text-sm font-semibold text-[var(--input-text)]">
+              輸入{source ? ` ${source.name}` : ""} TC
+            </label>
+            <span className="tc-digits text-xs text-[var(--panel-dim)]">{fps} fps</span>
           </div>
+          <input
+            id="tc-input"
+            ref={inputRef}
+            value={formatDigits(digits)}
+            onChange={(e) => setDigits(e.target.value.replace(/\D/g, "").slice(0, 8))}
+            onFocus={(e) => e.currentTarget.select()}
+            onClick={() => {
+              // 連續對時：點一下清空重打，不用逐字刪。
+              if (digits) setDigits("");
+            }}
+            inputMode="numeric"
+            pattern="[0-9]*"
+            autoFocus
+            autoComplete="off"
+            disabled={cameras.length === 0}
+            placeholder="--:--:--:--"
+            aria-invalid={inputInvalid}
+            className="tc-digits w-full bg-transparent font-extrabold text-[var(--input-text)] caret-[var(--input-text)] outline-none placeholder:text-[var(--panel-dim)] placeholder:opacity-40"
+            style={{ fontSize: "clamp(2.5rem, 12vw, 3rem)", lineHeight: 1.15, letterSpacing: "-0.02em" }}
+          />
+          <p className="mt-0.5 min-h-5 text-xs" role={inputInvalid ? "alert" : undefined}>
+            {inputInvalid ? (
+              <span className="text-[#ff7a6b]">數值不對：時 00–23、分秒 00–59、格數小於 {nominal}</span>
+            ) : (
+              <span className="text-[var(--panel-dim)]">{hint}</span>
+            )}
+            </p>
+          </div>
+        </div>
+      </div>
 
+      <OneScreen.Fill scroll className="overscroll-contain pb-6">
+        <section aria-label="換算結果">
           {/* 結果區：機位名小字在上，TC 大字在下；整列點按複製（不顯示按鈕） */}
           <div className="overflow-hidden rounded-[var(--radius)] bg-[var(--panel)] ring-1 ring-[var(--border)]">
             {others.map((camera) => {
-              const tc = resultFor(camera);
+              const result = resultFor(camera);
+              const tc = result?.tc ?? null;
+              const dayTag = result && result.day !== 0 ? (result.day > 0 ? "隔日" : "前一日") : null;
               const diff = source ? formatDiff(baseFrames(camera, nominal) - baseFrames(source, nominal), nominal) : "";
               const copied = copiedKey === `cam-${camera.id}`;
               const content = (
                 <>
                   <span className="flex items-center justify-between gap-3">
-                    <span className="text-lg font-bold text-[var(--signal)]">{camera.name}</span>
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="truncate text-lg font-bold text-[var(--signal)]">{camera.name}</span>
+                      {dayTag && (
+                        <span className="shrink-0 rounded-full px-2 py-0.5 text-xs font-bold text-[var(--accent)] ring-1 ring-[var(--accent)]/60">
+                          {dayTag}
+                        </span>
+                      )}
+                    </span>
                     <span
                       className={`tc-digits rounded-full px-2.5 py-0.5 text-sm font-semibold ring-1 ${
                         copied
@@ -421,7 +452,7 @@ export function App() {
                 <button
                   key={camera.id}
                   type="button"
-                  aria-label={`${camera.name} TC ${tc}，點按複製`}
+                  aria-label={`${camera.name} TC ${tc}${dayTag ? `（${dayTag}）` : ""}，點按複製`}
                   onClick={() => handleCopy(`cam-${camera.id}`, tc)}
                   className="block w-full border-t border-white/10 px-4 py-3 text-left first:border-t-0 active:bg-white/5"
                 >
@@ -446,7 +477,7 @@ export function App() {
         </section>
 
         {/* ── 基準對時（預設收合） ───────────────── */}
-        <section aria-label="基準對時" className="mt-3">
+        <section aria-label="基準對時" className="mt-2">
           <button
             type="button"
             aria-expanded={baselineExpanded}
@@ -485,7 +516,7 @@ export function App() {
                       type="button"
                       aria-pressed={fps === option}
                       onClick={() => setFps.mutate(option)}
-                      className={`tc-digits min-h-12 rounded-lg px-3.5 text-sm font-semibold ${
+                      className={`tc-digits min-h-12 rounded-[var(--radius)] px-3.5 text-sm font-semibold ${
                         fps === option
                           ? "bg-[var(--accent)] text-[var(--on-accent)]"
                           : "bg-[var(--surface)] ring-1 ring-[var(--border)]"
@@ -543,8 +574,8 @@ export function App() {
             </div>
           )}
         </section>
-      </main>
-    </div>
+      </OneScreen.Fill>
+    </OneScreen>
   );
 }
 
@@ -566,7 +597,20 @@ function CameraRow({
   const [baseText, setBaseText] = useState(savedBase);
   const [error, setError] = useState("");
   const [confirming, setConfirming] = useState(false);
+  const [savedFlash, setSavedFlash] = useState(false);
   const focusedRef = useRef<string | null>(null);
+  const savedKey = `${camera.name}|${savedBase}`;
+  const prevSavedKeyRef = useRef<string | null>(null);
+
+  // 基準/名稱真的存進去後閃「已儲存」，不用猜有沒有存到。
+  useEffect(() => {
+    const prev = prevSavedKeyRef.current;
+    prevSavedKeyRef.current = savedKey;
+    if (prev === null || prev === savedKey) return;
+    setSavedFlash(true);
+    const timer = window.setTimeout(() => setSavedFlash(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [savedKey]);
 
   // Follow saved values (e.g. after another edit) without clobbering typing.
   useEffect(() => {
@@ -664,7 +708,12 @@ function CameraRow({
         className={`mt-1.5 text-sm ${error ? "text-[var(--danger)]" : "text-[var(--dim)]"}`}
         role={error ? "alert" : undefined}
       >
-        {error || diffText}
+        {error || (
+          <>
+            {diffText}
+            {savedFlash && <span className="ml-2 font-semibold text-[var(--signal)]">已儲存</span>}
+          </>
+        )}
       </p>
     </li>
   );
