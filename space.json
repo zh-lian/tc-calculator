@@ -1,0 +1,8 @@
+{
+  "description": "A timecode calculator for multi-camera sync: set each camera's reference timecode at the same moment, then enter one camera's timecode to get all others converted.",
+  "entry": "client/dist/index.html",
+  "name": "TC 對時計算",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "tc-dui-shi-ji-suan"
+}
